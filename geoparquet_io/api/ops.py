@@ -3333,6 +3333,7 @@ def convert_to_iceberg(
     output_dir: str | Path,
     *,
     overwrite: bool = False,
+    resolve_crs_references: bool = False,
     verbose: bool = False,
     location: str | None = None,
     compression: str | None = None,
@@ -3367,6 +3368,9 @@ def convert_to_iceberg(
         overwrite: Replace an existing ``output_dir`` (default: False). A
             non-empty directory that is not an Iceberg table is refused
             even so
+        resolve_crs_references: Resolve ``srid:`` and ``projjson:`` references
+            with consistent metadata during export (default: False). All
+            matched files must agree on the CRS of each geometry
         verbose: Log the write's memory-limit decisions, as the CLI's
             ``--verbose`` does (default: False)
         location: If given, rewrite every absolute path the write baked
@@ -3401,10 +3405,10 @@ def convert_to_iceberg(
             exists and ``overwrite`` is not set, ``output_dir`` holds
             something that is not an Iceberg table, ``input_path`` has no
             resolvable geometry column, ``input_path`` declares non-planar
-            (geodesic/spherical) edges, or its geometry CRS is in a form
-            DuckDB's Iceberg writer cannot carry (``srid:<n>`` /
-            ``projjson:<key>``), which would declare OGC:CRS84 over other
-            coordinates. A failure from the underlying COPY is not
+            (geodesic/spherical) edges, or the table would declare OGC:CRS84
+            over coordinates in another CRS. Each geometry's ``srid:`` or
+            ``projjson:`` reference must have a known authority code consistent
+            with the metadata. A failure from the underlying COPY is not
             translated: DuckDB's own exception propagates
         OptionalDependencyError: ``location`` was given and fastavro is not
             installed
@@ -3421,6 +3425,7 @@ def convert_to_iceberg(
         _path_str(input_path),
         _path_str(output_dir),
         overwrite=overwrite,
+        resolve_crs_references=resolve_crs_references,
         verbose=verbose,
         location=location,
         compression=compression,

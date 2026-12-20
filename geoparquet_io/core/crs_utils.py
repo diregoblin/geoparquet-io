@@ -923,6 +923,59 @@ def _native_type_crs_value(parquet_file, column: str | None = None):
     return parsed.get("crs") if parsed else None
 
 
+def _checked_iceberg_code(crs: object, column: str) -> str | None:
+    """An id must describe the actual definition before we discard that definition."""
+    if not isinstance(crs, dict):
+        return None
+    code = _resolvable_authority_code(crs)
+    if code is None or _CRS_DEFINING_MEMBERS.isdisjoint(crs):
+        return code
+    # crs_equal compares ids first; load_crs(dict) may fall back to the id.
+    # Here we need independent parses of both sides, even for the default CRS.
+    text = _projjson_text(crs)
+    body = _load_crs_cached("json", text) if text is not None else None
+    declared = load_crs(code)
+    if body is None or declared is None or not body.equals(declared, ignore_axis_order=True):
+        raise GeoParquetError(
+            f"Cannot represent the PROJJSON definition of {column!r} as {code}. "
+            "Check the CRS definition and its authority id before writing Iceberg."
+        )
+    return code
+
+
+def indirect_crs_authority_code(parquet_file: str, geometry_column: str) -> str | None:
+    """Check native CRS carriers; return a cast target for references only.
+
+    A native reference is evidence even when its value is empty. Resolve
+    it before ``crs_of`` merges unknown and default values into ``None``.
+    Only a definition's own verified id may replace the original reference.
+    """
+    from geoparquet_io.core.duckdb_metadata import resolve_crs_reference
+
+    raw = _native_type_crs_value(parquet_file, geometry_column)
+    indirect = isinstance(raw, str) and raw.lower().startswith(("srid:", "projjson:"))
+    if raw is None:
+        return None
+    resolved = resolve_crs_reference(parquet_file, raw)
+    code = _checked_iceberg_code(resolved, geometry_column)
+    if indirect and code is None:
+        raise GeoParquetError(
+            f"Cannot represent {geometry_column!r}'s CRS reference {raw[:80]!r} in Iceberg. "
+            "Supply an unambiguous CRS with a known authority id."
+        )
+    # A geo block may be absent or describe only a different column. An
+    # explicit null in THIS column, however, says the coordinates are unknown.
+    _, column, stated, block = _crs_from_geo_block(parquet_file, geometry_column, quiet=True)
+    if stated and column == geometry_column:
+        _checked_iceberg_code(block, geometry_column)
+        if not block or not crs_equal(block, resolved):
+            raise GeoParquetError(
+                f"Cannot label {geometry_column!r}: the geo metadata "
+                "and the Parquet type do not agree. Check both before writing Iceberg."
+            )
+    return code if indirect else None
+
+
 def _crs_from_native_geo_type(
     parquet_file, column: str | None = None
 ) -> tuple[dict | str | None, bool]:
@@ -1459,6 +1512,15 @@ def _load_crs_cached(kind: str, key: str):
         return None
 
 
+def _projjson_text(value: dict) -> str | None:
+    """The same bounded cache key for exact parsing and id-fallback parsing."""
+    try:
+        text = json.dumps(value, sort_keys=True)
+    except (TypeError, ValueError):
+        return None
+    return text if len(text) <= MAX_PROJJSON_CHARS else None
+
+
 def load_crs(value: object):
     """The pyproj CRS a CRS value names, or None when nothing can read it.
 
@@ -1473,11 +1535,8 @@ def load_crs(value: object):
     if hasattr(value, "to_json_dict") and hasattr(value, "is_geographic"):
         return value  # already a pyproj CRS
     if isinstance(value, dict):
-        try:
-            text = json.dumps(value, sort_keys=True)
-        except (TypeError, ValueError):
-            return None
-        if len(text) > MAX_PROJJSON_CHARS:
+        text = _projjson_text(value)
+        if text is None:
             return None
         loaded = _load_crs_cached("json", text)
         if loaded is not None:

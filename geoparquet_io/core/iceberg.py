@@ -18,6 +18,7 @@ happened, so :func:`require_iceberg_write_support` gates on
 
 from __future__ import annotations
 
+import glob
 import json
 import shutil
 from collections.abc import Callable
@@ -27,11 +28,18 @@ from urllib.parse import urlparse
 
 from geoparquet_io.core.column_selection import find_column
 from geoparquet_io.core.compression import resolve_codec
-from geoparquet_io.core.crs_utils import crs_equal, crs_of
+from geoparquet_io.core.crs_utils import (
+    crs_equal,
+    crs_of,
+    indirect_crs_authority_code,
+    source_crs_is_unknown,
+)
 from geoparquet_io.core.duckdb_utils import (
     _install_and_load_extension,
+    describe_query,
     duckdb_capabilities,
     get_duckdb_connection,
+    parse_duckdb_geo_type,
     quote_identifier,
     sql_literal,
     sql_path,
@@ -39,6 +47,7 @@ from geoparquet_io.core.duckdb_utils import (
 from geoparquet_io.core.exceptions import GeoParquetError, InvalidParameterError
 from geoparquet_io.core.file_utils import (
     atomic_write,
+    glob_matches,
     guard_input_not_inside_output_dir,
     handle_output_overwrite,
     has_glob_pattern,
@@ -421,13 +430,9 @@ def _require_the_crs_was_carried(input_path: str, geometry_column: str, output_d
     WGS84 over projected metres, and every reader doing geography on it is
     wrong.
 
-    gpio cannot make DuckDB's writer read those forms, but it knows the real
-    answer -- ``crs_of`` is the CRS owner and resolves all three forms -- so
-    it refuses rather than warns. A table whose declared CRS contradicts its
-    own coordinates is wrong in the one way a reader cannot detect, and a
-    warning on stderr is not a guard against publishing it; the error names
-    the one-command fix instead (``gpio convert geoparquet`` rewrites the CRS
-    inline, after which this write carries it -- measured).
+    The COPY labels resolvable references with their authority code (#1494).
+    Keep this check for definitions without a usable code and for any
+    fallback to the default despite the cast.
 
     The oracle is the table DuckDB actually wrote, not a prediction of what
     it would write, which is why this runs after the COPY rather than with
@@ -459,14 +464,88 @@ def _require_the_crs_was_carried(input_path: str, geometry_column: str, output_d
     shutil.rmtree(output_dir, ignore_errors=True)
     raise GeoParquetError(
         f"Refusing to write {output_dir}: the table would declare "
-        f"{_CRS84_GEOMETRY_TYPE}, but {input_path}'s geometry is in {label}. "
-        "DuckDB's Iceberg writer only resolves an inline PROJJSON CRS; an "
-        "'srid:<n>' or 'projjson:<key>' one falls back to Iceberg's "
-        "OGC:CRS84 default, which would leave the coordinates correct and "
-        "the declared CRS wrong. Rewrite the CRS inline first:\n"
+        f"{_CRS84_GEOMETRY_TYPE}, but {input_path}'s column {geometry_column!r} is in {label}. "
+        "DuckDB fell back to Iceberg's OGC:CRS84 default, which would leave "
+        "the coordinates correct and the declared CRS wrong. Check the CRS "
+        "and try rewriting it inline first:\n"
         "  gpio convert geoparquet <input> rewritten.parquet\n"
         "then convert rewritten.parquet instead."
     )
+
+
+def _iceberg_file(path: str) -> str:
+    """DuckDB expands wildcards even in quoted filenames and inside lists.
+
+    Local filenames have already been resolved. For example map[1].parquet
+    must not become map1.parquet on the way from DESCRIBE to COPY.
+    """
+    return sql_path(path if is_remote_url(path) else glob.escape(path))
+
+
+def _iceberg_inputs(input_path: str) -> tuple[list[str], str]:
+    """Check and COPY the same set of files, even with dotfiles or overlapping **."""
+    if not has_glob_pattern(input_path):
+        return [input_path], _iceberg_file(input_path)
+    files = list(dict.fromkeys(glob_matches(input_path)))
+    if not files:
+        raise GeoParquetError(f"No files match the Iceberg input pattern {input_path!r}.")
+    # Escaping rules for local files are not portable to object stores.
+    if is_remote_url(input_path) and any(has_glob_pattern(path) for path in files):
+        raise GeoParquetError("The Iceberg input includes an unresolved remote wildcard.")
+    paths = ", ".join(_iceberg_file(path) for path in files)
+    return files, f"read_parquet([{paths}])"
+
+
+def _iceberg_geometries(con, files: list[str]) -> tuple[list[str], dict[str, str]]:
+    """Match every geometry independently, including fields hidden by the first schema."""
+    primary = require_geometry_column(primary_geometry_column(files[0], con=con), files[0])
+    baseline = {}
+    casts = {}
+    columns = []
+    for path in files:
+        schema = describe_query(con, f"SELECT * FROM read_parquet({_iceberg_file(path)})")
+        native = [name for name, kind in schema if parse_duckdb_geo_type(kind) is not None]
+        if not columns:
+            columns = list(native)
+            if find_column(primary, columns) is None:
+                # Preserve the existing single-file path for a primary detected
+                # by metadata or name only.
+                if len(files) > 1:
+                    raise GeoParquetError(f"Missing geometry type for {primary!r} in {path}.")
+                columns.append(primary)
+                native.append(primary)
+        if len(native) != len(columns):
+            raise GeoParquetError(f"Different sets of geometry columns in {files[0]} and {path}.")
+        for column in columns:
+            actual = find_column(column, native, option_name="geometry column")
+            if actual is None:
+                raise GeoParquetError(f"Missing geometry column {column!r} in {path}.")
+            require_planar_export_file(path, target="iceberg", geometry_column=actual)
+            code = indirect_crs_authority_code(path, actual)
+            if code is not None:
+                casts.setdefault(column, code)
+            if len(files) == 1:
+                continue
+            crs = crs_of(path, geometry_column=actual, quiet=True)
+            if crs is None and source_crs_is_unknown(path, actual):
+                raise GeoParquetError(f"Unknown CRS in {path}, column {actual!r}.")
+            if column in baseline and not crs_equal(crs, baseline[column]):
+                raise GeoParquetError(
+                    f"Cannot combine {files[0]} and {path}: different CRSs for {column!r}. "
+                    "Reproject the files to a common CRS first."
+                )
+            baseline.setdefault(column, crs)
+    return columns, casts
+
+
+def _iceberg_query(relation: str, casts: dict[str, str]) -> str:
+    """Label verified references without transforming coordinates or changing field order."""
+    replacements = []
+    for column, code in casts.items():
+        col = quote_identifier(column)
+        replacements.append(f"{col}::GEOMETRY({sql_literal(code)}) AS {col}")
+    projection = f"* REPLACE ({', '.join(replacements)})" if replacements else "*"
+    return f"SELECT {projection} FROM {relation}"
 
 
 def write_iceberg_table(
@@ -474,6 +553,7 @@ def write_iceberg_table(
     output_dir: str,
     *,
     overwrite: bool = False,
+    resolve_crs_references: bool = False,
     verbose: bool = False,
     location: str | None = None,
     compression: str | None = None,
@@ -506,11 +586,11 @@ def write_iceberg_table(
     DuckDB cannot write as Iceberg's planar ``geometry`` type
     (:func:`~geoparquet_io.core.geometry_repair.require_planar_export_file`).
 
-    One refusal cannot be made up front, because its oracle is the table
-    DuckDB actually wrote: an input whose geometry CRS is written in an
-    indirect Parquet form (``srid:<n>`` or ``projjson:<key>``) is read by
-    DuckDB's Iceberg writer as Iceberg's ``OGC:CRS84`` default, producing a
-    table that declares lon/lat WGS84 over, say, EPSG:5070 metres.
+    For every file, check all geometry columns before the COPY. With
+    ``resolve_crs_references`` each geometry uses the verified code of its ``srid:<n>`` or
+    ``projjson:<key>`` reference. A glob must agree column by column.
+    This labels the existing coordinates without reprojecting them.
+    If DuckDB falls back to Iceberg's ``OGC:CRS84`` default instead,
     :func:`_require_the_crs_was_carried` compares what was written against
     what ``crs_of`` reads from the input and refuses the mismatch -- from
     *inside* ``replacing_output_dir`` and after removing the table it is
@@ -540,6 +620,9 @@ def write_iceberg_table(
             any prior contents are removed -- only once every refusal above
             has already passed.
         overwrite: Replace an existing ``output_dir``.
+        resolve_crs_references: Resolve verified native Parquet CRS references
+            in COPY. Off by default; otherwise an indirect non-default CRS
+            requires an inline rewrite before export.
         verbose: Passed through to the write's memory-limit scope.
         compression: Parquet codec for the data files (ZSTD, GZIP, BROTLI,
             LZ4, SNAPPY, UNCOMPRESSED); ``None`` writes gpio's default, ZSTD,
@@ -621,18 +704,28 @@ def write_iceberg_table(
     try:
         _require_duckdb_v2()
 
-        geometry_column = require_geometry_column(
-            primary_geometry_column(input_path, con=con), input_path
-        )
-        require_planar_export_file(input_path, target="iceberg", geometry_column=geometry_column)
+        files, relation = _iceberg_inputs(input_path)
+        columns, casts = _iceberg_geometries(con, files)
+        if not resolve_crs_references:
+            for column, code in casts.items():
+                if not crs_equal(code, "OGC:CRS84"):
+                    raise GeoParquetError(
+                        f"Refusing to write {output_dir}: DuckDB can declare "
+                        f"{_CRS84_GEOMETRY_TYPE} for {column!r} in {code}. "
+                        "Use --resolve-crs-references to label the existing coordinates, or "
+                        "rewrite the CRS inline first:\n"
+                        "  gpio convert geoparquet <input> rewritten.parquet"
+                    )
+            casts = {}
 
         _load_iceberg_extension(con)
 
         property_clause = "".join(
             f", {quote_identifier(key)} {sql_literal(value)}" for key, value in properties.items()
         )
+        query = _iceberg_query(relation, casts)
         copy_sql = (
-            f"COPY (SELECT * FROM {sql_path(input_path)}) TO {sql_path(output_dir)} "
+            f"COPY ({query}) TO {sql_path(output_dir)} "
             f'(FORMAT iceberg, "format-version" 3{property_clause})'
         )
         # Every refusal above has passed: only now is a pre-existing table
@@ -655,7 +748,8 @@ def write_iceberg_table(
             # Inside the block on purpose: this is the last thing that can
             # refuse, and raising here is what puts an overwrite caller's
             # previous table back.
-            _require_the_crs_was_carried(input_path, geometry_column, output_dir)
+            for column in columns:
+                _require_the_crs_was_carried(files[0], column, output_dir)
     finally:
         con.close()
 

@@ -370,28 +370,29 @@ geometry column becomes a native Iceberg `geometry(<crs>)` schema field, with
 the source CRS carried through exactly -- `geometry(OGC:CRS84)`,
 `geometry(EPSG:5070)`, and so on.
 
-!!! warning "An `srid:<n>` or `projjson:<key>` input CRS is refused"
-    DuckDB's Iceberg writer resolves an **inline** PROJJSON geometry CRS to
-    its authority code, but a Parquet geometry CRS written in either indirect
-    form -- `srid:5070`, or `projjson:<key>` naming a key in the file's own
-    footer metadata -- it reads as Iceberg's `OGC:CRS84` default, with no
-    error. The coordinates would be written unchanged, so the table would
-    claim lon/lat WGS84 over projected metres and no reader could tell.
+By default gpio refuses indirect CRS references that could leave the
+table declaring `geometry(OGC:CRS84)` over projected metres. Use
+`--resolve-crs-references` to label each geometry with the verified
+authority code of its `srid:<n>` or `projjson:<key>` reference. For example,
+`srid:5070` becomes `geometry(EPSG:5070)` with no intermediate file.
+The coordinates stay unchanged. Alternatively, use `gpio convert geoparquet`
+to rewrite the input with an inline CRS before exporting it.
 
-    gpio reads all three forms, so it sees the disagreement and **refuses the
-    write** rather than warning about it, removing the table it had already
-    written (and restoring the previous one, under `--overwrite`). The
-    workaround is one command: `gpio convert geoparquet <input>
-    rewritten.parquet` rewrites the CRS inline, and converting
-    `rewritten.parquet` instead carries it through. The refusal message says
-    exactly that, and `gpio inspect meta <input>` shows which form a file
-    uses.
+All files in a glob must carry the same geometry columns, with compatible
+CRSs and planar edges. An unresolved reference, a definition contradicting
+its authority code or explicit disagreement between the native type
+and the `geo` block stops the export. Check `gpio inspect meta <input>`.
+If the writer still falls back to `OGC:CRS84` for a different input CRS,
+gpio removes the new table and restores any previous one under `--overwrite`.
 
 === "CLI"
 
     <!-- doctest: skip="requires DuckDB >= 2.0" -->
     ```bash
     gpio convert iceberg data.parquet table_dir/
+
+    # Resolve each file's CRS references, requiring agreement across files
+    gpio convert iceberg 'parts/*.parquet' table_dir/ --resolve-crs-references
 
     # Replace an existing table directory
     gpio convert iceberg data.parquet table_dir/ --overwrite
@@ -404,6 +405,8 @@ the source CRS carried through exactly -- `geometry(OGC:CRS84)`,
     from geoparquet_io.api import ops
 
     ops.convert_to_iceberg('data.parquet', 'table_dir/')
+
+    ops.convert_to_iceberg('parts/*.parquet', 'table_dir/', resolve_crs_references=True)
 
     # Replace an existing table directory
     ops.convert_to_iceberg('data.parquet', 'table_dir/', overwrite=True)

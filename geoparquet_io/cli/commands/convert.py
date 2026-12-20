@@ -960,6 +960,14 @@ def convert_shapefile(
 @click.argument("output_dir")
 @overwrite_option
 @click.option(
+    "--resolve-crs-references",
+    is_flag=True,
+    help=(
+        "Carry verified srid: and projjson: references through COPY without "
+        "reprojecting. All files must agree on each geometry column's CRS."
+    ),
+)
+@click.option(
     "--location",
     default=None,
     help=(
@@ -1004,6 +1012,7 @@ def convert_iceberg(
     input_file,
     output_dir,
     overwrite,
+    resolve_crs_references,
     location,
     write,
     target_file_size_mb,
@@ -1055,6 +1064,7 @@ def convert_iceberg(
             input_file,
             output_dir,
             overwrite=overwrite,
+            resolve_crs_references=resolve_crs_references,
             verbose=verbose,
             location=location,
             # `write` is this command's three write flags, packed by
